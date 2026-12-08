@@ -74,6 +74,67 @@ function fmt(v) {
   const when = (v.created_at || "").slice(0, 10);
   return `🎬 <b>${esc(t)}</b>\n🆔 <code>${esc(v.video_id)}</code> · 👤 ${esc(v.author || "?")} · 👁 ${v.views ?? 0}\n📂 ${esc(v.source_section || v.source_page || "?")} · 📅 ${when} · ${v.has_mp4 ? "✅可播" : "⚠️无mp4"}${v.needs_rescrape ? " · 🔁待重爬" : ""}\n🔗 ${esc(v.video_url || SITE)}`;
 }
+
+function directMp4(v) {
+  const d = v.duration || "";
+  return (d.startsWith("http") && d.includes(".mp4")) ? d : null;
+}
+function videoKeyboard(v) {
+  return { inline_keyboard: [[{ text: "📥 发视频", callback_data: "vid:" + v.video_id }]] };
+}
+async function sendCard(env, chatId, v) {
+  return send(env, chatId, fmt(v), { reply_markup: videoKeyboard(v) });
+}
+async function sendVideo(env, chatId, v) {
+  // 直接发原视频：只有 duration 里带 mp4 直链的才行（库里约 1566 条）。
+  // hsex 那种是 m3u8 流、没有 mp4 文件，发不了，只能给链接。
+  // Telegram 限制：传 URL 上限 20MB，自己上传（multipart）上限 50MB，超过只能给链接。
+  const mp4 = directMp4(v);
+  if (!mp4) return send(env, chatId, "这条没有可直接发的 mp4（比如 hsex 是 m3u8 流），只能发链接：\n" + fmt(v));
+  let size = null;
+  try {
+    const h = await fetch(mp4, { method: "HEAD", redirect: "follow" });
+    if (h.ok) {
+      const ct = h.headers.get("content-type") || "";
+      if (!ct.includes("mp4")) throw new Error("not mp4");
+      const len = h.headers.get("content-length");
+      if (len) size = parseInt(len, 10);
+    }
+  } catch (e) { /* HEAD 失败就按未知大小走下面兜底 */ }
+  const caption = ((v.title || "(无标题)").slice(0, 200)) + "\n🆔 " + v.video_id;
+  if (size != null && size > 50 * 1024 * 1024) {
+    return send(env, chatId, "这条视频太大（超过 50MB），Telegram 发不了原文件，只能发链接：\n" + fmt(v));
+  }
+  if (size == null || size <= 20 * 1024 * 1024) {
+    // 传 URL 让 Telegram 自己去拉，最稳
+    const r = await tg(env, "sendVideo", { chat_id: chatId, video: mp4, caption, supports_streaming: true });
+    if (r.ok) return;
+    if (size != null) return send(env, chatId, "Telegram 拉这个视频失败了，只能发链接：\n" + fmt(v));
+    // 大小未知、URL 发送失败：改走自己上传
+  }
+  try {
+    const resp = await fetch(mp4, { redirect: "follow" });
+    if (!resp.ok) throw new Error("download " + resp.status);
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > 50 * 1024 * 1024) throw new Error("too big");
+    const fd = new FormData();
+    fd.append("chat_id", String(chatId));
+    fd.append("video", new Blob([buf], { type: "video/mp4" }), "video.mp4");
+    fd.append("caption", caption);
+    fd.append("supports_streaming", "true");
+    const up = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendVideo`, { method: "POST", body: fd });
+    const uj = await up.json();
+    if (uj.ok) return;
+    throw new Error(uj.description || ("upload " + up.status));
+  } catch (e) {
+    return send(env, chatId, "这条原视频发不出来（" + esc(e.message || String(e)).slice(0, 80) + "），只能发链接：\n" + fmt(v));
+  }
+}
+async function handleSendVideo(env, chatId, videoId) {
+  const list = await sbGet(env, `select=${FIELDS}&video_id=eq.${encodeURIComponent(videoId)}&limit=1`);
+  if (!list.length) return send(env, chatId, "没找到这个视频。");
+  return sendVideo(env, chatId, list[0]);
+}
 function today() { return new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10); } // 北京时间
 
 async function tg(env, method, body) {
@@ -101,6 +162,7 @@ async function handleCommand(env, chatId, text) {
       "🔁 /pending — 待重爬列表（前 10）\n" +
       "🔁 /recrawl 视频ID — 标记待重爬\n" +
       "🗑 /del 视频ID — 下架（先点确认按钮才删）\n" +
+      "📥 每条下面的「发视频」按钮 — 把原视频直接发到聊天里（只有带 mp4 直链的才行）\n" +
       "👁 /top — 播放量前 5");
   }
 
@@ -120,13 +182,13 @@ async function handleCommand(env, chatId, text) {
   if (cmd === "/latest") {
     const list = await sbGet(env, `select=${FIELDS}&removed=not.is.true&order=created_at.desc&limit=5`);
     if (!list.length) return send(env, chatId, "库里暂时没有视频。");
-    for (const v of list) await send(env, chatId, fmt(v));
+    for (const v of list) await sendCard(env, chatId, v);
     return;
   }
 
   if (cmd === "/top") {
     const list = await sbGet(env, `select=${FIELDS}&removed=not.is.true&order=views.desc&limit=5`);
-    for (const v of list) await send(env, chatId, fmt(v));
+    for (const v of list) await sendCard(env, chatId, v);
     return;
   }
 
@@ -134,7 +196,7 @@ async function handleCommand(env, chatId, text) {
     if (!arg) return send(env, chatId, "用法：/search 关键词\n例：/search 猫");
     const list = await sbGet(env, `select=${FIELDS}&removed=not.is.true&title=ilike.*${encodeURIComponent(arg)}*&order=created_at.desc&limit=5`);
     if (!list.length) return send(env, chatId, `没搜到「${esc(arg)}」。换个词试试，短词只搜最近 14 天是站里的规则，机器人这边是全库搜。`);
-    for (const v of list) await send(env, chatId, fmt(v));
+    for (const v of list) await sendCard(env, chatId, v);
     return;
   }
 
@@ -144,24 +206,24 @@ async function handleCommand(env, chatId, text) {
     // 实测：两次调用 0.98 秒 / 0.74 秒，结果不同，都是可播视频。
     try {
       const list = await sbRpc(env, "random_playable", { p_limit: 1 });
-      if (list.length) return send(env, chatId, fmt(list[0]));
+      if (list.length) return sendCard(env, chatId, list[0]);
     } catch (e) { /* RPC 失败就兜底走最新一条 */ }
     const list = await sbGet(env, `select=${FIELDS}&removed=not.is.true&playable=is.true&order=created_at.desc&limit=1`);
     if (!list.length) return send(env, chatId, "随机失败，再点一次。");
-    return send(env, chatId, fmt(list[0]));
+    return sendCard(env, chatId, list[0]);
   }
 
   if (cmd === "/info") {
     if (!arg) return send(env, chatId, "用法：/info 视频ID");
     const list = await sbGet(env, `select=${FIELDS}&video_id=eq.${encodeURIComponent(arg)}&limit=1`);
     if (!list.length) return send(env, chatId, "没找到这个 ID。");
-    return send(env, chatId, fmt(list[0]));
+    return sendCard(env, chatId, list[0]);
   }
 
   if (cmd === "/pending") {
     const list = await sbGet(env, `select=${FIELDS}&needs_rescrape=is.true&removed=not.is.true&order=created_at.desc&limit=10`);
     if (!list.length) return send(env, chatId, "✅ 没有待重爬的视频。");
-    for (const v of list) await send(env, chatId, fmt(v));
+    for (const v of list) await sendCard(env, chatId, v);
     return;
   }
 
@@ -179,6 +241,11 @@ async function handleCommand(env, chatId, text) {
         { text: "❌ 取消", callback_data: "cancel" },
       ]]},
     });
+  }
+
+  if (cmd === "/video") {
+    if (!arg) return send(env, chatId, "用法：/video 视频ID\n也可以点每条下面的 📥 发视频 按钮。");
+    return handleSendVideo(env, chatId, arg);
   }
 
   return send(env, chatId, "没这个命令，/help 看列表。");
@@ -202,6 +269,13 @@ Deno.serve(async (request) => {
     const chatId = cq.message.chat.id;
     if (String(chatId) !== String(env.ADMIN_ID)) { await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "不是站主" }); return new Response("ok"); }
     if (cq.data === "cancel") { await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "已取消" }); await send(env, chatId, "已取消，没删。"); return new Response("ok"); }
+    if (cq.data?.startsWith("vid:")) {
+      const vid = cq.data.slice(4);
+      await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "正在发视频…" });
+      await send(env, chatId, "正在找这条的原视频…");
+      await handleSendVideo(env, chatId, vid);
+      return new Response("ok");
+    }
     if (cq.data?.startsWith("del:")) {
       const vid = cq.data.slice(4);
       const r = await sbPatch(env, vid, { removed: true });
