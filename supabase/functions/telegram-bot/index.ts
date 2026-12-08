@@ -1,8 +1,11 @@
 /**
- * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.2（按钮版）
+ * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.3（按钮版）
  *
- * v1.2 改动（2026-12-08，用户要求）：所有功能改成按钮，不用再打 /指令。
- *   - /start 发一个常驻底部按钮键盘：统计/最新/热门/随机/搜索/待重爬/查视频/发视频/标记重爬/下架/菜单
+ * v1.3 改动（2026-12-08，用户要求）：
+ *   - 每条视频下面加「👤 同作者」按钮，点一下看这个作者的其他视频
+ *   - 直接发文字就算搜索，不用先点搜索按钮、不用加 /
+ * v1.2 改动：所有功能改成按钮，不用再打 /指令。
+ *   - /start 发一个常驻底部按钮键盘：统计/最新/热门/随机/搜索/待重播/查视频/发视频/标记重爬/下架/菜单
  *   - 需要输入的（搜关键词、视频ID）点按钮后机器人追问一句，用户直接回文字就行（force_reply），不用加 /
  *   - 旧的 /指令还留着当备用，都能用
  * 本地 2GB 方案已取消（用户同日决定“算了”），继续走云端接口，发视频上限仍是 50MB。
@@ -129,7 +132,20 @@ function directMp4(v) {
   return (d.startsWith("http") && d.includes(".mp4")) ? d : null;
 }
 function videoKeyboard(v) {
-  return { inline_keyboard: [[{ text: "📥 发视频", callback_data: "vid:" + v.video_id }]] };
+  return { inline_keyboard: [[
+    { text: "📥 发视频", callback_data: "vid:" + v.video_id },
+    { text: "👤 同作者", callback_data: "same:" + v.video_id },
+  ]] };
+}
+async function handleSameAuthor(env, chatId, videoId) {
+  const list = await sbGet(env, `select=${FIELDS}&video_id=eq.${encodeURIComponent(videoId)}&limit=1`);
+  if (!list.length) return send(env, chatId, "没找到这个视频。");
+  const author = list[0].author || "";
+  if (!author) return send(env, chatId, "这条没有作者信息。");
+  const others = await sbGet(env, `select=${FIELDS}&author=eq.${encodeURIComponent(author)}&video_id=neq.${encodeURIComponent(videoId)}&removed=not.is.true&order=views.desc&limit=5`);
+  if (!others.length) return send(env, chatId, `👤 ${esc(author)} 没有其他视频了。`);
+  await send(env, chatId, `👤 <b>${esc(author)}</b> 的其他视频（播放量前 5）：`);
+  for (const v of others) await sendCard(env, chatId, v);
 }
 async function sendCard(env, chatId, v) {
   return send(env, chatId, fmt(v), { reply_markup: videoKeyboard(v) });
@@ -207,15 +223,16 @@ async function handleCommand(env, chatId, text) {
 
   if (cmd === "/start" || cmd === "/help") {
     return send(env, chatId,
-      "📺 <b>video-db 管理机器人</b>\n只认站主一个人。不用打指令，点下面的按钮就行。\n\n" +
+      "📺 <b>video-db 管理机器人</b>\n只认站主一个人。不用打指令，点下面的按钮就行，直接发文字就是搜索。\n\n" +
       "📊 统计 — 总量 / 今日新增 / 待重爬\n" +
       "🆕 最新 — 最新 5 条\n" +
       "🔥 热门 — 播放量前 5\n" +
       "🎲 随机 — 随机一条\n" +
-      "🔍 搜索 — 点一下再发关键词\n" +
+      "🔍 搜索 — 直接发关键词就行，也能点按钮\n" +
       "🔁 待重爬 — 待重爬列表（前 10）\n" +
       "ℹ️ 查视频 — 点一下再发视频ID\n" +
       "📥 发视频 — 点一下再发视频ID，把原视频直接发过来（只有带 mp4 直链的才行）\n" +
+      "👤 同作者 — 每条视频下面的按钮，看这个作者的其他视频\n" +
       "🔁 标记重爬 / 🗑 下架 — 点一下再发视频ID，下架要先点确认",
       { reply_markup: MENU_KEYBOARD });
   }
@@ -302,6 +319,11 @@ async function handleCommand(env, chatId, text) {
     return handleSendVideo(env, chatId, arg);
   }
 
+  if (cmd === "/same") {
+    if (!arg) return send(env, chatId, "用法：点每条视频下面的 👤 同作者 按钮，或者 /same 视频ID");
+    return handleSameAuthor(env, chatId, arg);
+  }
+
   return send(env, chatId, "没这个命令，点下面的按钮就行。", { reply_markup: MENU_KEYBOARD });
 }
 
@@ -330,6 +352,12 @@ Deno.serve(async (request) => {
       await handleSendVideo(env, chatId, vid);
       return new Response("ok");
     }
+    if (cq.data?.startsWith("same:")) {
+      const vid = cq.data.slice(5);
+      await tg(env, "answerCallbackQuery", { callback_query_id: cq.id, text: "正在找同作者视频…" });
+      await handleSameAuthor(env, chatId, vid);
+      return new Response("ok");
+    }
     if (cq.data?.startsWith("del:")) {
       const vid = cq.data.slice(4);
       const r = await sbPatch(env, vid, { removed: true });
@@ -348,6 +376,7 @@ Deno.serve(async (request) => {
     return new Response("ok");
   }
   // v1.2：用户回的是机器人追问的那句（force_reply），按追问的内容当输入，不用再打 /
+  // v1.3：既不是按钮也不是指令、也不是回追问的文字，直接当搜索关键词
   let text = msg.text;
   const t = text.trim();
   const isLabelOrCmd = t.startsWith("/") || LABELS[t] || INPUT_LABELS[t];
@@ -358,6 +387,7 @@ Deno.serve(async (request) => {
     else if (rt.startsWith(PROMPTS.video)) text = "/video " + t;
     else if (rt.startsWith(PROMPTS.recrawl)) text = "/recrawl " + t;
     else if (rt.startsWith(PROMPTS.del)) text = "/del " + t;
+    else text = "/search " + t;
   }
   try { await handleCommand(env, chatId, text); }
   catch (e) { await send(env, chatId, "❌ 出错了：" + esc(e.message || String(e))); }
