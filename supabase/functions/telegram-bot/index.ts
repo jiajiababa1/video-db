@@ -1,10 +1,10 @@
 /**
- * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.3（按钮版）
+ * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.4（按钮版）
  *
- * v1.3 改动（2026-12-08，用户要求）：
- *   - 每条视频下面加「👤 同作者」按钮，点一下看这个作者的其他视频
- *   - 直接发文字就算搜索，不用先点搜索按钮、不用加 /
- * v1.2 改动：所有功能改成按钮，不用再打 /指令。
+ * v1.4 改动（2026-12-08，用户要求）：
+ *   - 卡片带上封面图（thumbnail_url）；能发视频的直接发视频，不用用户再点按钮
+ *   - 发不了的（没 mp4 / 超 50MB）发带封面图的卡片，卡片下仍有 📥 发视频 / 👤 同作者
+ * v1.3 改动：每条视频下加「👤 同作者」按钮；直接发文字就算搜索。
  *   - /start 发一个常驻底部按钮键盘：统计/最新/热门/随机/搜索/待重播/查视频/发视频/标记重爬/下架/菜单
  *   - 需要输入的（搜关键词、视频ID）点按钮后机器人追问一句，用户直接回文字就行（force_reply），不用加 /
  *   - 旧的 /指令还留着当备用，都能用
@@ -147,8 +147,57 @@ async function handleSameAuthor(env, chatId, videoId) {
   await send(env, chatId, `👤 <b>${esc(author)}</b> 的其他视频（播放量前 5）：`);
   for (const v of others) await sendCard(env, chatId, v);
 }
+// 只有同作者按钮（视频已经发出去了，不用再发一遍）
+function sameAuthorKeyboard(v) {
+  return { inline_keyboard: [[{ text: "👤 同作者", callback_data: "same:" + v.video_id }]] };
+}
 async function sendCard(env, chatId, v) {
+  // v1.4：能发视频就直接发，不用用户再点；发不了就发带封面图的卡片
+  if (directMp4(v) && (await trySendVideo(env, chatId, v))) return;
+  const thumb = (v.thumbnail_url || "").trim();
+  if (thumb) {
+    const r = await tg(env, "sendPhoto", { chat_id: chatId, photo: thumb, caption: fmt(v), parse_mode: "HTML", reply_markup: videoKeyboard(v) });
+    if (r.ok) return;
+  }
   return send(env, chatId, fmt(v), { reply_markup: videoKeyboard(v) });
+}
+// 静默试发视频：成功 true，失败 false（不给用户发“发不了”的文字，调用方接着发卡片）
+async function trySendVideo(env, chatId, v) {
+  const mp4 = directMp4(v);
+  if (!mp4) return false;
+  let size = null;
+  try {
+    const h = await fetch(mp4, { method: "HEAD", redirect: "follow" });
+    if (h.ok) {
+      const ct = h.headers.get("content-type") || "";
+      if (!ct.includes("mp4")) return false;
+      const len = h.headers.get("content-length");
+      if (len) size = parseInt(len, 10);
+    }
+  } catch { /* HEAD 失败就按未知大小继续试 */ }
+  if (size != null && size > 50 * 1024 * 1024) return false;
+  const caption = fmt(v);
+  if (size == null || size <= 20 * 1024 * 1024) {
+    const r = await tg(env, "sendVideo", { chat_id: chatId, video: mp4, caption, parse_mode: "HTML", supports_streaming: true, reply_markup: sameAuthorKeyboard(v) });
+    if (r.ok) return true;
+    if (size != null) return false;
+  }
+  try {
+    const resp = await fetch(mp4, { redirect: "follow" });
+    if (!resp.ok) return false;
+    const buf = await resp.arrayBuffer();
+    if (buf.byteLength > 50 * 1024 * 1024) return false;
+    const fd = new FormData();
+    fd.append("chat_id", String(chatId));
+    fd.append("video", new Blob([buf], { type: "video/mp4" }), "video.mp4");
+    fd.append("caption", caption);
+    fd.append("parse_mode", "HTML");
+    fd.append("supports_streaming", "true");
+    fd.append("reply_markup", JSON.stringify(sameAuthorKeyboard(v)));
+    const up = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendVideo`, { method: "POST", body: fd });
+    const uj = await up.json();
+    return !!uj.ok;
+  } catch { return false; }
 }
 async function sendVideo(env, chatId, v) {
   // 直接发原视频：只有 duration 里带 mp4 直链的才行（库里约 1566 条）。
@@ -231,7 +280,7 @@ async function handleCommand(env, chatId, text) {
       "🔍 搜索 — 直接发关键词就行，也能点按钮\n" +
       "🔁 待重爬 — 待重爬列表（前 10）\n" +
       "ℹ️ 查视频 — 点一下再发视频ID\n" +
-      "📥 发视频 — 点一下再发视频ID，把原视频直接发过来（只有带 mp4 直链的才行）\n" +
+      "📥 发视频 — 能直接发的视频不用点，自己就发过来了；发不了的卡片上有按钮\n" +
       "👤 同作者 — 每条视频下面的按钮，看这个作者的其他视频\n" +
       "🔁 标记重爬 / 🗑 下架 — 点一下再发视频ID，下架要先点确认",
       { reply_markup: MENU_KEYBOARD });
