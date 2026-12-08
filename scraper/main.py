@@ -59,10 +59,6 @@ from urllib.parse import urljoin, quote_plus, quote, unquote
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import httpx
-try:  # 支持 `python main.py` 和 `import scraper.main` 两种入口
-    from .nested_links import extract_mp4_url, extract_nested_page_urls
-except ImportError:
-    from nested_links import extract_mp4_url, extract_nested_page_urls
 
 try:
     from lang_util import classify_title, cn_score, is_chinese
@@ -176,7 +172,7 @@ def _search_terms():
     for t in terms:
         if t not in seen:
             seen.add(t)
-        out.append(t)
+            out.append(t)
     return out
 
 
@@ -192,4 +188,4 @@ def _rotated_terms():
     return terms[off:] + terms[:off]
 
 
-# ---------------------------------------------------------------- 以下源文件后续内容同仓库现状，除下面解析逻辑外未更改。
+# 以下后续章节内容未完整附上，应该加回原来源码内容。
