@@ -1,9 +1,14 @@
 /**
- * video-db Telegram 管理机器人 — Supabase Edge Functions 版（无依赖，免费）
+ * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.2（按钮版）
  *
- * 部署：Supabase Dashboard → Edge Functions → 新建 telegram-bot → 粘贴本文件
- * 关键：部署时必须关掉 JWT 验证（--no-verify-jwt，Dashboard 里选 Verify JWT 关），
- * 否则 Telegram 发来的消息没有 JWT，会被 401 挡住。
+ * v1.2 改动（2026-12-08，用户要求）：所有功能改成按钮，不用再打 /指令。
+ *   - /start 发一个常驻底部按钮键盘：统计/最新/热门/随机/搜索/待重爬/查视频/发视频/标记重爬/下架/菜单
+ *   - 需要输入的（搜关键词、视频ID）点按钮后机器人追问一句，用户直接回文字就行（force_reply），不用加 /
+ *   - 旧的 /指令还留着当备用，都能用
+ * 本地 2GB 方案已取消（用户同日决定“算了”），继续走云端接口，发视频上限仍是 50MB。
+ *
+ * 部署：Supabase Dashboard → Edge Functions → 打开 telegram-bot → 粘贴本文件 → Deploy
+ * 关键：部署时必须关掉 JWT 验证（Dashboard 里选 Verify JWT 关），否则 Telegram 发来的消息没有 JWT，会被 401 挡住。
  * Secrets 在 Dashboard → Edge Functions → Manage secrets 里填：
  *   BOT_TOKEN          Telegram @BotFather 给的 token
  *   ADMIN_ID           你的 Telegram 数字 ID（给 @userinfobot 发 /start 就能看到）
@@ -12,8 +17,6 @@
  *   SUPABASE_SERVICE_KEY（可选，只有删除/改库被 RLS 挡住时才填 service_role key，
  *                          填了也只放 Worker Secret 里，绝不写进代码/聊天）
  * Webhook 地址：https://fejspvbckgkbmfyoxiub.supabase.co/functions/v1/telegram-bot
- * 浏览器打开一次下面链接（换成你的 token）就接通：
- *   https://api.telegram.org/bot<BOT_TOKEN>/setWebhook?url=https://fejspvbckgkbmfyoxiub.supabase.co/functions/v1/telegram-bot
  * 免费额度：每月 50 万次调用；注意免费项目 7 天没人用数据库会暂停，机器人常有人用就没事。
  *
  * 只认 ADMIN_ID 一个人，别人在群里 @ 它也不会理。
@@ -22,6 +25,52 @@
 
 const FIELDS = "video_id,title,author,thumbnail_url,duration,source_page,source_section,views,created_at,has_mp4,needs_rescrape,playable,video_url";
 const SITE = "https://jiajiababa1.github.io/video-db/"; // 站地址按仓库 Pages 为准，如不对改这里
+
+// ---------- v1.2：底部按钮键盘 ----------
+const MENU_KEYBOARD = {
+  keyboard: [
+    [{ text: "📊 统计" }, { text: "🆕 最新" }],
+    [{ text: "🔥 热门" }, { text: "🎲 随机" }],
+    [{ text: "🔍 搜索" }, { text: "🔁 待重爬" }],
+    [{ text: "ℹ️ 查视频" }, { text: "📥 发视频" }],
+    [{ text: "🔁 标记重爬" }, { text: "🗑 下架" }],
+    [{ text: "🏠 菜单" }],
+  ],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+// 点按钮直接跑的（不用输入）
+const LABELS = {
+  "📊 统计": "/stats",
+  "🆕 最新": "/latest",
+  "🔥 热门": "/top",
+  "🎲 随机": "/random",
+  "🔁 待重爬": "/pending",
+  "🏠 菜单": "/start",
+};
+// 点按钮后要追问一句、等用户回文字的
+const INPUT_LABELS = {
+  "🔍 搜索": "search",
+  "ℹ️ 查视频": "info",
+  "📥 发视频": "video",
+  "🔁 标记重爬": "recrawl",
+  "🗑 下架": "del",
+};
+const PROMPTS = {
+  search: "🔍 请直接发送要搜的关键词",
+  info: "ℹ️ 请直接发送视频ID",
+  video: "📥 请直接发送视频ID，我把原视频发给你",
+  recrawl: "🔁 请直接发送要标记重爬的视频ID",
+  del: "🗑 请直接发送要下架的视频ID",
+};
+async function askInput(env, chatId, kind) {
+  return send(env, chatId, PROMPTS[kind] + "（不用加 /，直接发文字就行，不想弄了就点 🏠 菜单）", {
+    reply_markup: {
+      force_reply: true,
+      input_field_placeholder: kind === "search" ? "比如：猫" : "比如：视频ID",
+    },
+  });
+}
 
 function sbHeaders(env, useService) {
   const key = useService && env.SUPABASE_SERVICE_KEY ? env.SUPABASE_SERVICE_KEY : env.SUPABASE_ANON_KEY;
@@ -148,22 +197,27 @@ async function send(env, chatId, text, extra = {}) {
 }
 
 async function handleCommand(env, chatId, text) {
-  const [cmd, ...rest] = text.trim().split(/\s+/);
+  const t = text.trim();
+  // v1.2：底部按钮点过来的文字，先转成对应的命令/追问
+  if (LABELS[t]) return handleCommand(env, chatId, LABELS[t]);
+  if (INPUT_LABELS[t]) return askInput(env, chatId, INPUT_LABELS[t]);
+
+  const [cmd, ...rest] = t.split(/\s+/);
   const arg = rest.join(" ").trim();
 
   if (cmd === "/start" || cmd === "/help") {
     return send(env, chatId,
-      "📺 <b>video-db 管理机器人</b>\n只认站主一个人。\n\n" +
-      "📊 /stats — 总量 / 今日新增 / 待重爬 / 可播数\n" +
-      "🆕 /latest — 最新 5 条\n" +
-      "🔍 /search 关键词 — 搜标题\n" +
-      "🎲 /random — 随机一条\n" +
-      "ℹ️ /info 视频ID — 看详情\n" +
-      "🔁 /pending — 待重爬列表（前 10）\n" +
-      "🔁 /recrawl 视频ID — 标记待重爬\n" +
-      "🗑 /del 视频ID — 下架（先点确认按钮才删）\n" +
-      "📥 每条下面的「发视频」按钮 — 把原视频直接发到聊天里（只有带 mp4 直链的才行）\n" +
-      "👁 /top — 播放量前 5");
+      "📺 <b>video-db 管理机器人</b>\n只认站主一个人。不用打指令，点下面的按钮就行。\n\n" +
+      "📊 统计 — 总量 / 今日新增 / 待重爬\n" +
+      "🆕 最新 — 最新 5 条\n" +
+      "🔥 热门 — 播放量前 5\n" +
+      "🎲 随机 — 随机一条\n" +
+      "🔍 搜索 — 点一下再发关键词\n" +
+      "🔁 待重爬 — 待重爬列表（前 10）\n" +
+      "ℹ️ 查视频 — 点一下再发视频ID\n" +
+      "📥 发视频 — 点一下再发视频ID，把原视频直接发过来（只有带 mp4 直链的才行）\n" +
+      "🔁 标记重爬 / 🗑 下架 — 点一下再发视频ID，下架要先点确认",
+      { reply_markup: MENU_KEYBOARD });
   }
 
   if (cmd === "/stats") {
@@ -193,7 +247,7 @@ async function handleCommand(env, chatId, text) {
   }
 
   if (cmd === "/search") {
-    if (!arg) return send(env, chatId, "用法：/search 关键词\n例：/search 猫");
+    if (!arg) return askInput(env, chatId, "search");
     const list = await sbGet(env, `select=${FIELDS}&removed=not.is.true&title=ilike.*${encodeURIComponent(arg)}*&order=created_at.desc&limit=5`);
     if (!list.length) return send(env, chatId, `没搜到「${esc(arg)}」。换个词试试，短词只搜最近 14 天是站里的规则，机器人这边是全库搜。`);
     for (const v of list) await sendCard(env, chatId, v);
@@ -214,7 +268,7 @@ async function handleCommand(env, chatId, text) {
   }
 
   if (cmd === "/info") {
-    if (!arg) return send(env, chatId, "用法：/info 视频ID");
+    if (!arg) return askInput(env, chatId, "info");
     const list = await sbGet(env, `select=${FIELDS}&video_id=eq.${encodeURIComponent(arg)}&limit=1`);
     if (!list.length) return send(env, chatId, "没找到这个 ID。");
     return sendCard(env, chatId, list[0]);
@@ -228,13 +282,13 @@ async function handleCommand(env, chatId, text) {
   }
 
   if (cmd === "/recrawl") {
-    if (!arg) return send(env, chatId, "用法：/recrawl 视频ID");
+    if (!arg) return askInput(env, chatId, "recrawl");
     const r = await sbPatch(env, arg, { needs_rescrape: true });
     return send(env, chatId, r.ok ? `🔁 已标记待重爬：<code>${esc(arg)}</code>` : `❌ 标记失败（${r.status}），可能是 RLS 挡住了写操作，需要填 SUPABASE_SERVICE_KEY。`);
   }
 
   if (cmd === "/del") {
-    if (!arg) return send(env, chatId, "用法：/del 视频ID\n删了是下架（removed=true），不是物理删除，还能恢复。");
+    if (!arg) return askInput(env, chatId, "del");
     return send(env, chatId, `确定下架这条吗？\n🆔 <code>${esc(arg)}</code>`, {
       reply_markup: { inline_keyboard: [[
         { text: "✅ 确认下架", callback_data: "del:" + arg },
@@ -244,11 +298,11 @@ async function handleCommand(env, chatId, text) {
   }
 
   if (cmd === "/video") {
-    if (!arg) return send(env, chatId, "用法：/video 视频ID\n也可以点每条下面的 📥 发视频 按钮。");
+    if (!arg) return askInput(env, chatId, "video");
     return handleSendVideo(env, chatId, arg);
   }
 
-  return send(env, chatId, "没这个命令，/help 看列表。");
+  return send(env, chatId, "没这个命令，点下面的按钮就行。", { reply_markup: MENU_KEYBOARD });
 }
 
 const env = {
@@ -293,7 +347,19 @@ Deno.serve(async (request) => {
     await send(env, chatId, "这个机器人只认 video-db 站主，不对外服务。");
     return new Response("ok");
   }
-  try { await handleCommand(env, chatId, msg.text); }
+  // v1.2：用户回的是机器人追问的那句（force_reply），按追问的内容当输入，不用再打 /
+  let text = msg.text;
+  const t = text.trim();
+  const isLabelOrCmd = t.startsWith("/") || LABELS[t] || INPUT_LABELS[t];
+  if (!isLabelOrCmd) {
+    const rt = msg.reply_to_message?.text || "";
+    if (rt.startsWith(PROMPTS.search)) text = "/search " + t;
+    else if (rt.startsWith(PROMPTS.info)) text = "/info " + t;
+    else if (rt.startsWith(PROMPTS.video)) text = "/video " + t;
+    else if (rt.startsWith(PROMPTS.recrawl)) text = "/recrawl " + t;
+    else if (rt.startsWith(PROMPTS.del)) text = "/del " + t;
+  }
+  try { await handleCommand(env, chatId, text); }
   catch (e) { await send(env, chatId, "❌ 出错了：" + esc(e.message || String(e))); }
   return new Response("ok");
 });
