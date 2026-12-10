@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""站点静态检查: HTML 内嵌 JS 语法 + scraper Python 语法 + JSON 合法性。
+"""站点静态检查: HTML 内嵌 JS 语法 + scraper Python 语法/导入 + JSON 合法性。
 用法: python3 tools/check_site.py (在仓库根目录运行; 需要 node 在 PATH 中)
-任一检查失败以非零码退出, 供 GitHub Actions 拦截坏提交。"""
+任一检查失败以非零码退出, 供 GitHub Actions 拦截坏代码。"""
 import json
 import py_compile
 import re
@@ -40,6 +40,15 @@ def check_python():
         except py_compile.PyCompileError as e:
             failures.append(f"{f.name}: {e}")
     print(f"scraper: {len(files)} py files checked")
+
+    # py_compile 不会解析 import；显式导入包入口，防止缺失 helper 到定时任务才暴露。
+    sys.path.insert(0, str(ROOT))
+    try:
+        from scraper import main as scraper_main  # noqa: F401
+    except Exception as e:
+        failures.append(f"scraper.main import: {type(e).__name__}: {e}")
+    else:
+        print("scraper.main: package import checked")
 
 
 def check_json():
