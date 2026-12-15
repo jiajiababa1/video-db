@@ -1809,8 +1809,19 @@ _DELETED_HINTS = ("this data has been deleted", "data does not exist", "has been
 
 
 def resolve_one(fetcher, mid):
-    url = f"{BASE_URL}/twjn.php?v={mid}"
-    txt = fetcher.fetch_resolve(url, tries=2, referer=BASE_URL + "/")
+    referer = BASE_URL + "/"
+    # Listing covers link directly to redirect.php; its public page exposes
+    # the final video.twimg.com URL as an ordinary "Video" anchor.
+    redirect_url = f"{BASE_URL}/redirect.php?v={mid}"
+    txt = fetcher.fetch_resolve(redirect_url, tries=2, referer=referer)
+    mp4 = _extract_mp4(txt)
+    if mp4:
+        return mp4
+
+    # Keep the existing twjn.php route as a fallback for items whose redirect
+    # page does not expose a direct media anchor.
+    twjn_url = f"{BASE_URL}/twjn.php?v={mid}"
+    txt = fetcher.fetch_resolve(twjn_url, tries=2, referer=referer)
     mp4 = _extract_mp4(txt)
     if mp4:
         return mp4
