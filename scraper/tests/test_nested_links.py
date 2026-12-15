@@ -27,6 +27,34 @@ class NestedLinkTests(unittest.TestCase):
     def test_nested_page_counts_as_resolvable(self):
         self.assertTrue(main._resolve_payload_ok('<iframe src="/v123"></iframe>'))
 
+    def test_resolve_one_prefers_public_redirect_video_anchor(self):
+        media = "https://video.twimg.com/amplify_video/123/vid/avc1/720x1280/clip.mp4"
+        seen = []
+
+        class StubFetcher:
+            def fetch_resolve(self, url, tries=2, referer=None):
+                seen.append(url)
+                return f'<a href="{media}">Video</a>'
+
+        self.assertEqual(main.resolve_one(StubFetcher(), "45"), media)
+        self.assertEqual(seen, ["https://monsnode.com/redirect.php?v=45"])
+
+    def test_resolve_one_falls_back_to_existing_twjn_route(self):
+        media = "https://video.twimg.com/ext_tw_video/123/pu/vid/clip.mp4"
+        seen = []
+        responses = {
+            "https://monsnode.com/redirect.php?v=45": "<html>no direct anchor</html>",
+            "https://monsnode.com/twjn.php?v=45": f'<a href="{media}">Video</a>',
+        }
+
+        class StubFetcher:
+            def fetch_resolve(self, url, tries=2, referer=None):
+                seen.append(url)
+                return responses[url]
+
+        self.assertEqual(main.resolve_one(StubFetcher(), "45"), media)
+        self.assertEqual(seen, list(responses))
+
     def test_follow_nested_page_until_mp4(self):
         root = "https://monsnode.com/twjn.php?v=1"
         child = "https://monsnode.com/v123"
