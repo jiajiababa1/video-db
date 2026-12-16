@@ -1,5 +1,15 @@
 /**
- * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.4（按钮版）
+ * video-db Telegram 管理机器人 — Supabase Edge Functions 版 v1.5（发视频修复版）
+ *
+ * v1.5 改动（2026-12-17，用户反馈“机器人发的不是视频，视频链接是以 .mp4 结尾的”）：
+ *   1. 查询字段补上 mp4_url（原来只取 duration，mp4 直链藏在 duration 里才发得出，字段依赖很脆）；
+ *      directMp4() 改成 mp4_url 优先、duration 兜底，并且只认路径以 .mp4 结尾的地址；
+ *   2. 发不出文件时不再退回站内页面链接（monsnode.com/vXXX），而是给 .mp4 直链；
+ *   3. 发送链路改为三级：URL 直发(≤5MB) → 自己下载后 multipart 上传 sendVideo(≤50MB) →
+ *      同一份字节再试 sendDocument（Telegram 有时按视频校验编解码失败，当文件发能过）；
+ *      旧代码是 URL 发失败且已知大小就直接放弃发链接，这是“只收到链接”的主因；
+ *   4. 上传文件名用 <视频ID>.mp4，卡片文案里的链接也以 .mp4 结尾；
+ *   5. HEAD 探测 5s、下载 20s 超时，避免 Edge Function 卡死；测试：node tools/test_telegram_mp4.mjs（36 项）。
  *
  * v1.4 改动（2026-12-08，用户要求）：
  *   - 卡片带上封面图（thumbnail_url）；能发视频的直接发视频，不用用户再点按钮
@@ -26,7 +36,7 @@
  * 读库走 anon key；删/重爬默认也走 anon，RLS 挡住就自动改走 service key（如果填了）。
  */
 
-const FIELDS = "video_id,title,author,thumbnail_url,duration,source_page,source_section,views,created_at,has_mp4,needs_rescrape,playable,video_url";
+const FIELDS = "video_id,title,author,thumbnail_url,duration,mp4_url,source_page,source_section,views,created_at,has_mp4,needs_rescrape,playable,video_url";
 const SITE = "https://jiajiababa1.github.io/video-db/"; // 站地址按仓库 Pages 为准，如不对改这里
 
 // ---------- v1.2：底部按钮键盘 ----------
@@ -124,13 +134,106 @@ function esc(s) { return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&
 function fmt(v) {
   const t = (v.title || "(无标题)").slice(0, 60);
   const when = (v.created_at || "").slice(0, 10);
-  return `🎬 <b>${esc(t)}</b>\n🆔 <code>${esc(v.video_id)}</code> · 👤 ${esc(v.author || "?")} · 👁 ${v.views ?? 0}\n📂 ${esc(v.source_section || v.source_page || "?")} · 📅 ${when} · ${v.has_mp4 ? "✅可播" : "⚠️无mp4"}${v.needs_rescrape ? " · 🔁待重爬" : ""}\n🔗 ${esc(v.video_url || SITE)}`;
+  return `🎬 <b>${esc(t)}</b>\n🆔 <code>${esc(v.video_id)}</code> · 👤 ${esc(v.author || "?")} · 👁 ${v.views ?? 0}\n📂 ${esc(v.source_section || v.source_page || "?")} · 📅 ${when} · ${v.has_mp4 ? "✅可播" : "⚠️无mp4"}${v.needs_rescrape ? " · 🔁待重爬" : ""}\n🔗 ${esc(directMp4(v) || v.video_url || SITE)}`;
 }
 
-function directMp4(v) {
-  const d = v.duration || "";
-  return (d.startsWith("http") && d.includes(".mp4")) ? d : null;
+// ---------- mp4 helpers (start) —— tools/test_telegram_mp4.mjs 会单独 eval 这一段 ----------
+// Telegram Bot API 上限：传 URL 让 TG 自己抓 ≤5MB；multipart 自己上传 ≤50MB（要更大得挂本地 Bot API server）。
+const TG_URL_MAX = 5 * 1024 * 1024;
+const TG_UPLOAD_MAX = 50 * 1024 * 1024;
+const MB = 1024 * 1024;
+
+// 只认 http(s) 且路径以 .mp4 结尾的（?tag=12 这类查询串不算，仍然算 mp4）
+function isMp4Url(u) {
+  if (!u || typeof u !== "string") return false;
+  const t = u.trim();
+  if (!/^https?:\/\//i.test(t)) return false;
+  const path = t.split("#")[0].split("?")[0];
+  return /\.mp4$/i.test(path);
 }
+
+// mp4_url 优先，duration 兜底（历史数据里 duration 字段被写进了 mp4 直链）
+function directMp4(v) {
+  for (const raw of [v && v.mp4_url, v && v.duration]) {
+    if (isMp4Url(raw)) return raw.trim();
+  }
+  return null;
+}
+
+// 上传时用的文件名，保证是 .mp4 结尾
+function mp4FileName(v, mp4) {
+  const id = String((v && v.video_id) || "").replace(/[^\w.-]/g, "").slice(0, 40);
+  return (id ? id : "video") + ".mp4";
+}
+
+async function probeMp4Size(url) {
+  try {
+    const h = await fetch(url, { method: "HEAD", redirect: "follow", signal: AbortSignal.timeout(5000) });
+    if (!h.ok) return null;
+    const ct = h.headers.get("content-type") || "";
+    if (ct && !/mp4|octet-stream|video/i.test(ct)) return -1; // 明确不是视频，别发
+    const len = h.headers.get("content-length");
+    return len ? parseInt(len, 10) : null;
+  } catch { return null; }
+}
+
+// 同一份字节按 method 上传（sendVideo / sendDocument）
+async function uploadMp4Multipart(env, chatId, method, buf, fileName, caption, replyMarkup) {
+  const fd = new FormData();
+  fd.append("chat_id", String(chatId));
+  fd.append(method === "sendDocument" ? "document" : "video", new Blob([buf], { type: "video/mp4" }), fileName);
+  fd.append("caption", caption);
+  fd.append("parse_mode", "HTML");
+  if (method === "sendVideo") fd.append("supports_streaming", "true");
+  if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: "POST", body: fd });
+  const j = await r.json().catch(() => ({}));
+  if (!j.ok) throw new Error(j.description || (method + " " + r.status));
+  return j;
+}
+
+/**
+ * 把一条视频真正发出去。返回 { ok, mp4, size, reason, via }
+ * 顺序：URL 直发 → 自己下载 multipart sendVideo → multipart sendDocument。
+ * 任何一步失败都继续下一步，只有全部失败才让调用方退回文字（文字里给 .mp4 直链）。
+ */
+async function deliverMp4(env, chatId, v, caption, replyMarkup) {
+  const mp4 = directMp4(v);
+  if (!mp4) return { ok: false, reason: "no_mp4" };
+  const size = await probeMp4Size(mp4);
+  if (size === -1) return { ok: false, mp4, reason: "not_video_content" };
+  if (size != null && size > TG_UPLOAD_MAX) {
+    return { ok: false, mp4, size, reason: "超过 50MB（" + Math.round(size / MB) + "MB），Telegram 机器人发不了原文件" };
+  }
+  // 1) 小文件先让 Telegram 直接拉外链，最省内存
+  if (size == null || size <= TG_URL_MAX) {
+    const r = await tg(env, "sendVideo", {
+      chat_id: chatId, video: mp4, caption, parse_mode: "HTML", supports_streaming: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    if (r && r.ok) return { ok: true, mp4, size, via: "url" };
+  }
+  // 2) 自己下载再上传（URL 发送失败 / 文件 5~50MB 都走这里）
+  let buf = null;
+  try {
+    const resp = await fetch(mp4, { redirect: "follow", signal: AbortSignal.timeout(20000) });
+    if (resp.ok) buf = await resp.arrayBuffer();
+  } catch { buf = null; }
+  if (!buf) return { ok: false, mp4, size, reason: "下载原视频失败" };
+  if (buf.byteLength > TG_UPLOAD_MAX) {
+    return { ok: false, mp4, size: buf.byteLength, reason: "超过 50MB（" + Math.round(buf.byteLength / MB) + "MB）" };
+  }
+  const fileName = mp4FileName(v, mp4);
+  const errs = [];
+  for (const method of ["sendVideo", "sendDocument"]) {
+    try {
+      await uploadMp4Multipart(env, chatId, method, buf, fileName, caption, replyMarkup);
+      return { ok: true, mp4, size: buf.byteLength, via: method };
+    } catch (e) { errs.push((e && e.message) || String(e)); }
+  }
+  return { ok: false, mp4, size: buf.byteLength, reason: errs[0] || "发送失败" };
+}
+// ---------- mp4 helpers (end) ----------
 function videoKeyboard(v) {
   return { inline_keyboard: [[
     { text: "📥 发视频", callback_data: "vid:" + v.video_id },
@@ -163,86 +266,21 @@ async function sendCard(env, chatId, v) {
 }
 // 静默试发视频：成功 true，失败 false（不给用户发“发不了”的文字，调用方接着发卡片）
 async function trySendVideo(env, chatId, v) {
-  const mp4 = directMp4(v);
-  if (!mp4) return false;
-  let size = null;
-  try {
-    const h = await fetch(mp4, { method: "HEAD", redirect: "follow" });
-    if (h.ok) {
-      const ct = h.headers.get("content-type") || "";
-      if (!ct.includes("mp4")) return false;
-      const len = h.headers.get("content-length");
-      if (len) size = parseInt(len, 10);
-    }
-  } catch { /* HEAD 失败就按未知大小继续试 */ }
-  if (size != null && size > 50 * 1024 * 1024) return false;
-  const caption = fmt(v);
-  if (size == null || size <= 20 * 1024 * 1024) {
-    const r = await tg(env, "sendVideo", { chat_id: chatId, video: mp4, caption, parse_mode: "HTML", supports_streaming: true, reply_markup: sameAuthorKeyboard(v) });
-    if (r.ok) return true;
-    if (size != null) return false;
-  }
-  try {
-    const resp = await fetch(mp4, { redirect: "follow" });
-    if (!resp.ok) return false;
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > 50 * 1024 * 1024) return false;
-    const fd = new FormData();
-    fd.append("chat_id", String(chatId));
-    fd.append("video", new Blob([buf], { type: "video/mp4" }), "video.mp4");
-    fd.append("caption", caption);
-    fd.append("parse_mode", "HTML");
-    fd.append("supports_streaming", "true");
-    fd.append("reply_markup", JSON.stringify(sameAuthorKeyboard(v)));
-    const up = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendVideo`, { method: "POST", body: fd });
-    const uj = await up.json();
-    return !!uj.ok;
-  } catch { return false; }
+  const r = await deliverMp4(env, chatId, v, fmt(v), sameAuthorKeyboard(v));
+  return !!r.ok;
 }
 async function sendVideo(env, chatId, v) {
-  // 直接发原视频：只有 duration 里带 mp4 直链的才行（库里约 1566 条）。
-  // hsex 那种是 m3u8 流、没有 mp4 文件，发不了，只能给链接。
-  // Telegram 限制：传 URL 上限 20MB，自己上传（multipart）上限 50MB，超过只能给链接。
-  const mp4 = directMp4(v);
-  if (!mp4) return send(env, chatId, "这条没有可直接发的 mp4（比如 hsex 是 m3u8 流），只能发链接：\n" + fmt(v));
-  let size = null;
-  try {
-    const h = await fetch(mp4, { method: "HEAD", redirect: "follow" });
-    if (h.ok) {
-      const ct = h.headers.get("content-type") || "";
-      if (!ct.includes("mp4")) throw new Error("not mp4");
-      const len = h.headers.get("content-length");
-      if (len) size = parseInt(len, 10);
-    }
-  } catch (e) { /* HEAD 失败就按未知大小走下面兜底 */ }
-  const caption = ((v.title || "(无标题)").slice(0, 200)) + "\n🆔 " + v.video_id;
-  if (size != null && size > 50 * 1024 * 1024) {
-    return send(env, chatId, "这条视频太大（超过 50MB），Telegram 发不了原文件，只能发链接：\n" + fmt(v));
+  // 尽量把视频本体发出去；实在发不出去，给的也一定是 .mp4 直链，不是站内页链接。
+  // Telegram 限制：外链直发 ≤5MB、multipart 上传 ≤50MB（要更大得自建 Bot API server）。
+  const cap = ((v.title || "(无标题)").slice(0, 200)) + "\n🆔 " + v.video_id;
+  const r = await deliverMp4(env, chatId, v, cap, null);
+  if (r.ok) return;
+  if (r.mp4) {
+    return send(env, chatId,
+      "原视频文件没发出去（" + esc(String(r.reason || "未知原因")).slice(0, 120) + "），给你 .mp4 直链：\n" +
+      esc(r.mp4) + (r.size ? "\n📦 约 " + Math.round(r.size / MB) + "MB" : ""));
   }
-  if (size == null || size <= 20 * 1024 * 1024) {
-    // 传 URL 让 Telegram 自己去拉，最稳
-    const r = await tg(env, "sendVideo", { chat_id: chatId, video: mp4, caption, supports_streaming: true });
-    if (r.ok) return;
-    if (size != null) return send(env, chatId, "Telegram 拉这个视频失败了，只能发链接：\n" + fmt(v));
-    // 大小未知、URL 发送失败：改走自己上传
-  }
-  try {
-    const resp = await fetch(mp4, { redirect: "follow" });
-    if (!resp.ok) throw new Error("download " + resp.status);
-    const buf = await resp.arrayBuffer();
-    if (buf.byteLength > 50 * 1024 * 1024) throw new Error("too big");
-    const fd = new FormData();
-    fd.append("chat_id", String(chatId));
-    fd.append("video", new Blob([buf], { type: "video/mp4" }), "video.mp4");
-    fd.append("caption", caption);
-    fd.append("supports_streaming", "true");
-    const up = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendVideo`, { method: "POST", body: fd });
-    const uj = await up.json();
-    if (uj.ok) return;
-    throw new Error(uj.description || ("upload " + up.status));
-  } catch (e) {
-    return send(env, chatId, "这条原视频发不出来（" + esc(e.message || String(e)).slice(0, 80) + "），只能发链接：\n" + fmt(v));
-  }
+  return send(env, chatId, "这条没有 .mp4 直链（可能是 m3u8 流或没爬到源文件），只能发页面链接：\n" + fmt(v));
 }
 async function handleSendVideo(env, chatId, videoId) {
   const list = await sbGet(env, `select=${FIELDS}&video_id=eq.${encodeURIComponent(videoId)}&limit=1`);
